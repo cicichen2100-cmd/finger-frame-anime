@@ -1,4 +1,4 @@
 interface:
   display_name: "AI 指尖入漫"
-  short_description: "一张人像或宠物照共用遮脸手势参考，合成框内日漫、框外写实的短片"
-  default_prompt: "用 $finger-frame-anime 将我的照片做成 15 秒指尖入漫视频，写实版和日漫版共用打码动作参考。"
+  short_description: "一张照片做框内日漫、框外写实的指尖入漫短片，支持单图和动框模式"
+  default_prompt: "用 $finger-frame-anime 把我的照片做成 15 秒指尖入漫，优先共用打码手势参考，无法生成动作时可做照片动框版。"

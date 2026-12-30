@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Composite two local 15 s takes through the same animated aperture as the guide."""
+"""Composite a pair of gesture clips or two registered stills through a 15 s aperture."""
 import argparse
 import contextlib
 import hashlib
@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 try:
-    from PIL import Image, ImageChops, ImageDraw, ImageOps
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 except ImportError:
     sys.exit("Pillow 9.1+ is required for composition.")
 
@@ -36,6 +36,63 @@ def executable():
         except ImportError:
             raise ValueError("Install FFmpeg or set FFMPEG to its executable.")
     return [path, "-nostdin", "-hide_banner"]
+
+
+def read_photo(path):
+    with Image.open(path) as src:
+        if getattr(src, "n_frames", 1) != 1:
+            raise ValueError("Use one still image per layer")
+        pic = ImageOps.exif_transpose(src)
+        if "A" in pic.getbands() or "transparency" in pic.info:
+            pic = pic.convert("RGBA")
+            bg = Image.new("RGB",pic.size,(245,245,245))
+            bg.paste(pic,mask=pic.getchannel("A"))
+            return bg
+        return pic.convert("RGB")
+
+
+def prepare_photo(path, target):
+    if not target or target.suffix.lower() not in (".jpg",".jpeg"):
+        raise ValueError("--prepare-photo requires --out new.jpg")
+    pic = read_photo(path)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with target.open("xb") as file:
+        pic.save(file,format="JPEG",quality=96,subsampling=0)
+    return {"status":"needs_media_import","image":str(target),"size":pic.size}
+
+
+def still_pair(a, b, face):
+    """Use one transform for both layers. Extend the sides without stretching a portrait."""
+    real, anime = read_photo(a), read_photo(b)
+    w,h = real.size
+    if abs((anime.width / anime.height)/(w/h) - 1) > .015:
+        raise ValueError("Stills have different aspect ratios. Redraw B at A's original framing.")
+    if face:
+        x,y,width = face
+        if not (0 <= x <= 1 and 0 <= y <= 1 and 0 < width <= 1):
+            raise ValueError("--face expects normalized eye midpoint X Y and head width")
+        scale = max(min(W/w,H/h), min(320/(w*width),2*max(W/w,H/h)))
+        ox,oy = round(640-x*w*scale),round(252-y*h*scale)
+    else:
+        scale = min(W/w,H/h)
+        ox,oy = round((W-w*scale)/2),round((H-h*scale)/2)
+    tw,th = max(1,round(w*scale)),max(1,round(h*scale))
+    # Keep one dimension flush and never float a four-sided photo over the fill.
+    ox = min(max(0,W-tw),max(min(0,W-tw),ox))
+    oy = min(max(0,H-th),max(min(0,H-th),oy))
+    bounds = max(0,ox),max(0,oy),min(W,ox+tw),min(H,oy+th)
+    left,top,right,bottom = bounds
+    if right-left < 120 or bottom-top < 120:
+        raise ValueError("Subject area is too small. Check --face or use a tighter source.")
+    def place(pic):
+        backdrop = ImageOps.fit(pic,(80,45)).filter(ImageFilter.GaussianBlur(6))
+        out = backdrop.resize(SIZE,Image.Resampling.BICUBIC)
+        region = ((left-ox)*pic.width/tw,(top-oy)*pic.height/th,
+                  (right-ox)*pic.width/tw,(bottom-oy)*pic.height/th)
+        tile = pic.resize((right-left,bottom-top),Image.Resampling.LANCZOS,box=region)
+        out.paste(tile,(left,top))
+        return out
+    return place(real), place(anime)
 
 
 def duration(ff, path):
@@ -225,9 +282,17 @@ def same_media(p,q):
 
 
 def run(opt):
+    if opt.prepare_photo:
+        if opt.real or opt.anime or opt.stills or opt.check or opt.align or opt.review or opt.face:
+            raise ValueError("Use --prepare-photo with --out new.jpg only")
+        return prepare_photo(opt.prepare_photo,opt.out)
     ff = executable()
     track, words, flash = load_assets()
     if opt.check:
+        if opt.stills:
+            sp.run(ff + ["-v","error","-f","lavfi","-i","color=size=1280x720:rate=30",
+                         "-frames:v","1","-c:v","libx264","-f","null","-"],check=True,timeout=60)
+            return {"ready":True,"mode":"still_window","frames":COUNT,"fps":FPS,"size":SIZE}
         duration(ff,GUIDE)
         test = ff + ["-v","error","-i",str(GUIDE),"-an","-vf","scale=64:36",
                      "-c:v","libx264","-progress","pipe:1","-f","null","-"]
@@ -242,9 +307,16 @@ def run(opt):
     for path in (opt.out,opt.review):
         if path and path.exists():
             raise ValueError(f"Choose a new file, already exists: {path}")
-    secs = [duration(ff,p) for p in (opt.real,opt.anime)]
-    if same_media(opt.real,opt.anime) or any(same_media(p,GUIDE) for p in (opt.real,opt.anime)):
-        raise ValueError("Use two distinct generated takes. The masked guide is not a take.")
+    if same_media(opt.real,opt.anime) or (GUIDE.is_file() and any(same_media(p,GUIDE) for p in (opt.real,opt.anime))):
+        raise ValueError("Use two distinct layers. The masked guide is not a take.")
+    if opt.stills:
+        real,anime = still_pair(opt.real,opt.anime,opt.face)
+        ctx_a,ctx_b = contextlib.nullcontext(lambda _:real),contextlib.nullcontext(lambda _:anime)
+    else:
+        if opt.face:
+            raise ValueError("--face is only for --stills")
+        ctx_a = frames(ff,opt.real,duration(ff,opt.real))
+        ctx_b = frames(ff,opt.anime,duration(ff,opt.anime))
     sync,pose = calibration(opt.align,track)
     if opt.review:
         opt.review.parent.mkdir(parents=True,exist_ok=True)
@@ -256,7 +328,7 @@ def run(opt):
         cmd = ff+["-v","error","-f","rawvideo","-s","1280x720","-pix_fmt","rgb24","-r","30",
                   "-i","pipe:0","-an","-c:v","libx264","-pix_fmt","yuv420p","-crf","17",
                   "-preset","veryfast","-movflags","+faststart",str(target)]
-        with frames(ff,opt.real,secs[0]) as a, frames(ff,opt.anime,secs[1]) as b:
+        with ctx_a as a, ctx_b as b:
             with sp.Popen(cmd,stdin=sp.PIPE) as enc:
                 for n in range(COUNT):
                     ia,ib = map(round,interpolate(sync,n))
@@ -284,7 +356,8 @@ def run(opt):
         if opt.review:
             review.save(opt.review,quality=92)
         target.replace(opt.out)
-    return {"status":"needs_visual_review","out":str(opt.out),"frames":COUNT,
+    return {"status":"needs_visual_review","mode":"still_window" if opt.stills else "video_pair",
+            "out":str(opt.out),"frames":COUNT,
             "clipped_frames":len(missed),"first_clipped":missed[:8]}
 
 
@@ -292,7 +365,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("real","anime","out","review","align"):
         p.add_argument("--"+key,type=Path)
-    for key in ("check","no-captions","no-glitch"):
+    p.add_argument("--prepare-photo",type=Path,help="Make a fresh RGB JPEG for media re-import")
+    p.add_argument("--face",nargs=3,type=float,metavar=("X","Y","WIDTH"),
+                   help="Still pair only: normalized eye midpoint and head width")
+    for key in ("check","no-captions","no-glitch","stills"):
         p.add_argument("--"+key,action="store_true")
     try:
         print(json.dumps(run(p.parse_args())))
